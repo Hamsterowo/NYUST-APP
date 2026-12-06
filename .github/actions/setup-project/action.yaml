@@ -18,7 +18,7 @@ runs:
     # Gradle 8.14 / Kotlin 2.2.20 不支援，build 會直接失敗。
     - name: Set up Java 21
       if: inputs.gradle == 'true'
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@v5
       with:
         distribution: temurin
         java-version: '21'
