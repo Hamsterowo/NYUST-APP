@@ -14,6 +14,15 @@ inputs:
 runs:
   using: composite
   steps:
+    # 固定 JDK 版本，不用 runner 內建的 Java。ubuntu-26.04 預設是 Java 25，
+    # Gradle 8.14 / Kotlin 2.2.20 不支援，build 會直接失敗。
+    - name: Set up Java 21
+      if: inputs.gradle == 'true'
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+
     # cache: true 同時快取 Flutter SDK 與 ~/.pub-cache，不需要另外快取 pub。
     - uses: subosito/flutter-action@v2
       with:
