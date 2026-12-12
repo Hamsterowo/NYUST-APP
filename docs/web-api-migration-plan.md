@@ -7,7 +7,7 @@
 
 ## 目標
 
-把解析 HTML 的**爬蟲**換成直接呼叫 **JSON 端點**。不改登入方式：網頁登入（驗證碼 → cookie）照舊，背景成績通知、離線處理（[`docs/offline.md`](offline.md)）的行為都不變。
+把解析 HTML 的**爬蟲**換成直接呼叫 **JSON 端點**。不改登入方式：網頁登入（驗證碼 → cookie）照舊，背景成績通知、離線處理（[CLAUDE.md 的「Offline handling & session resilience」](../CLAUDE.md#offline-handling--session-resilience)）的行為都不變。
 
 **不在範圍內**
 
@@ -93,7 +93,7 @@
 ### 每個 PR 的檢查清單
 
 - [ ] 新的資料取得程式取代舊爬蟲，**舊爬蟲在同一個 PR 刪除**（含 `ApiService` facade 裡的對應呼叫）。
-- [ ] 回傳的錯誤契約跟現在一樣能區分 `network_error` / `session_expired` / `error`（見 `docs/offline.md`）。**session 過期時，網頁 JSON 端點通常會被導到登入頁，拿到的是 HTML 而不是 JSON**：要把這種情況判成 `session_expired`，不能判成解析錯誤。
+- [ ] 回傳的錯誤契約跟現在一樣能區分 `network_error` / `session_expired` / `error`（見[錯誤處理改善計畫](error-handling-improvement-plan.md)）。**session 過期時，網頁 JSON 端點通常會被導到登入頁，拿到的是 HTML 而不是 JSON**：要把這種情況判成 `session_expired`，不能判成解析錯誤。
 - [ ] 欄位缺口：新來源少了畫面上有的欄位 → **停下來問**，不自行刪欄位或補爬蟲。
 - [ ] 新來源第一次抓到資料時只更新快取、不發成績通知（只有成績、會進背景比對的資料需要）。
 - [ ] Demo 模式：`MockData` 回傳的是領域模型，原則上不用改；確認 demo 帳號登入後畫面正常。
