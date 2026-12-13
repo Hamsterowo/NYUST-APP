@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import 'package:html/parser.dart' as hp;
@@ -13,6 +14,53 @@ abstract class BaseScraper {
   dom.Document parseHtml(dynamic html) {
     if (html is String) return hp.parse(html);
     return hp.parse(html.toString());
+  }
+
+  /// 解析相對或同網域 `http://` 轉址網址，確保繼續以 HTTPS 傳送 Secure cookie。
+  static String _resolveRedirectUrl(String currentUrl, String nextUrl) {
+    if (nextUrl.startsWith('http://webapp.yuntech.edu.tw')) {
+      return 'https://${nextUrl.substring('http://'.length)}';
+    }
+    if (nextUrl.startsWith('http')) {
+      return nextUrl;
+    }
+    final uri = Uri.parse(currentUrl);
+    return '${uri.scheme}://${uri.host}${nextUrl.startsWith('/') ? '' : '/'}$nextUrl';
+  }
+
+  /// 從「頁面重新導向中」HTML 解析 `var|let|const redirectUrl = "..."` 或 `'...'` 的目標網址。
+  ///
+  /// 新版 ASP.NET Core 改用雙引號且會將 `&` 編碼為 `\u0026`，透過 JSON 解碼還原。
+  @visibleForTesting
+  static String? extractJsRedirectUrl(String html) {
+    final pattern = RegExp(
+      r'''(?:var|let|const)\s+redirectUrl\s*=\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')''',
+    );
+    final match = pattern.firstMatch(html);
+    if (match == null) return null;
+
+    final literal = match.group(1);
+    if (literal == null) return null;
+
+    String? decoded;
+    try {
+      if (literal.startsWith('"')) {
+        final value = jsonDecode(literal);
+        decoded = value is String ? value : null;
+      } else if (literal.startsWith("'")) {
+        final inner = literal
+            .substring(1, literal.length - 1)
+            .replaceAll(r"\'", "'")
+            .replaceAll('"', r'\"');
+        final value = jsonDecode('"$inner"');
+        decoded = value is String ? value : null;
+      }
+    } catch (_) {
+      return null;
+    }
+
+    final trimmed = decoded?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
   }
 
   /// 封裝 GET 請求，並處理雲科大特有的 JavaScript 導向 (Redirecting 頁面)
@@ -33,35 +81,25 @@ abstract class BaseScraper {
       if (response.statusCode == 301 || response.statusCode == 302) {
         final nextUrl = response.headers.value('location');
         if (nextUrl != null) {
-          final uri = Uri.parse(currentUrl);
-          final nextUri = nextUrl.startsWith('http')
-              ? nextUrl
-              : '${uri.scheme}://${uri.host}${nextUrl.startsWith('/') ? '' : '/'}$nextUrl';
+          final nextUri = _resolveRedirectUrl(currentUrl, nextUrl);
 
-          if (kDebugMode)
+          if (kDebugMode) {
             print('BaseScraper: Detected HTTP 302 redirect to $nextUri');
+          }
           currentUrl = nextUri;
           redirectCount++;
           continue;
         }
       }
 
-      if (response.data is String &&
-          response.data.toString().contains('var redirectUrl')) {
-        final text = response.data.toString();
-        final match = RegExp(
-          r"var\s+redirectUrl\s*=\s*'([^']+)'",
-        ).firstMatch(text);
+      if (response.data is String) {
+        final nextUrl = extractJsRedirectUrl(response.data as String);
+        if (nextUrl != null) {
+          final nextUri = _resolveRedirectUrl(currentUrl, nextUrl);
 
-        if (match != null && match.group(1) != null) {
-          final nextUrl = match.group(1)!;
-          final uri = Uri.parse(currentUrl);
-          final nextUri = nextUrl.startsWith('http')
-              ? nextUrl
-              : '${uri.scheme}://${uri.host}${nextUrl.startsWith('/') ? '' : '/'}$nextUrl';
-
-          if (kDebugMode)
+          if (kDebugMode) {
             print('BaseScraper: Detected JS redirect to $nextUri');
+          }
           currentUrl = nextUri;
           redirectCount++;
           continue;
