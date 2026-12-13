@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
+import 'package:html/parser.dart' as hp;
 import '../../utils/network_error.dart';
 import 'base_scraper.dart';
 
@@ -8,18 +9,96 @@ import 'base_scraper.dart';
 class SsoScraper extends BaseScraper {
   SsoScraper(super.dio);
 
-  static const String loginPageUrl =
-      'https://webapp.yuntech.edu.tw/YunTechSSO/Account/Login';
-  static const String captchaUrl =
-      'https://webapp.yuntech.edu.tw/YunTechSSO/Captcha/Number';
+  static const String _origin = 'https://webapp.yuntech.edu.tw';
+  static const String loginPageUrl = '$_origin/YunTechSSO/Account/Login';
+  static const String captchaUrl = '$_origin/YunTechSSO/Captcha/Number';
 
   /// 開啟二步驟驗證（TOTP / Google Authenticator）的帳號，登入後會被導向這頁。
   static const String authenticatorUrl =
-      'https://webapp.yuntech.edu.tw/YunTechSSO/Account/Authenticator';
+      '$_origin/YunTechSSO/Account/Authenticator';
 
   /// TOTP 驗證碼的提交端點（Authenticator 表單的 action）。
   static const String validateTotpUrl =
-      'https://webapp.yuntech.edu.tw/YunTechSSO/Account/ValidateGoogleAuthCode';
+      '$_origin/YunTechSSO/Account/ValidateGoogleAuthCode';
+
+  /// 正規化學校回傳的轉址網址：補上 origin，並將同網域的 `http://` 升級為 `https://`，
+  /// 避免 Azure App Gateway 偶發回傳 http 導致 `Secure` cookie 遺失。
+  static String _normalizeRedirectUrl(String location) {
+    if (location.startsWith('http://webapp.yuntech.edu.tw')) {
+      return 'https://${location.substring('http://'.length)}';
+    }
+    if (location.startsWith('http')) {
+      return location;
+    }
+    return '$_origin${location.startsWith('/') ? '' : '/'}$location';
+  }
+
+  /// 從登入／驗證頁 HTML 解析學校回傳的錯誤訊息。
+  ///
+  /// 支援新版 ASP.NET Core 的 `toastr.error(...)` / `toastr.warning(...)`
+  /// （包含 JS 字串跳脫與雙重 HTML entity 編碼），以及舊版 MVC 的
+  /// `.validation-summary-errors` / `.field-validation-error`。
+  @visibleForTesting
+  static String? extractServerError(String html) {
+    final toastrPattern = RegExp(
+      r'''toastr\.(?:error|warning)\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*[,)]''',
+    );
+    final match = toastrPattern.firstMatch(html);
+    if (match != null) {
+      final literal = match.group(1);
+      if (literal != null) {
+        final decodedJs = _decodeJsStringLiteral(literal);
+        if (decodedJs != null) {
+          final plain = hp.parseFragment(decodedJs).text?.trim() ?? '';
+          if (plain.isNotEmpty) {
+            return plain;
+          }
+        }
+      }
+    }
+
+    final document = hp.parse(html);
+    String? serverMessage;
+    final validationSum = document
+        .querySelector('.validation-summary-errors')
+        ?.text
+        .trim();
+    if (validationSum != null && validationSum.isNotEmpty) {
+      serverMessage = validationSum;
+    }
+
+    final fieldError = document
+        .querySelector('.field-validation-error')
+        ?.text
+        .trim();
+    if (fieldError != null && fieldError.isNotEmpty) {
+      serverMessage = serverMessage == null
+          ? fieldError
+          : '$serverMessage ($fieldError)';
+    }
+
+    return serverMessage;
+  }
+
+  static String? _decodeJsStringLiteral(String literal) {
+    try {
+      if (literal.startsWith('"')) {
+        final decoded = jsonDecode(literal);
+        return decoded is String ? decoded : null;
+      }
+      if (literal.startsWith("'")) {
+        final inner = literal
+            .substring(1, literal.length - 1)
+            .replaceAll(r"\'", "'")
+            .replaceAll('"', r'\"');
+        final decoded = jsonDecode('"$inner"');
+        return decoded is String ? decoded : null;
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
 
   /// 初始化登入：獲取 VerificationToken 與驗證碼圖片
   Future<Map<String, dynamic>> loginInit() async {
@@ -107,17 +186,23 @@ class SsoScraper extends BaseScraper {
         'pSecretString': captcha.toUpperCase(),
         'pRememberMe': rememberMe.toString(),
         'RedirectTo': '',
-        'ReturnUrl': '/YunTechSSO/',
+        'auth_appid': '',
+        'auth_token': '',
+        'auth_sig': '',
+        'auth_ts': '',
+        'auth_nonce': '',
+        'auth_version': '',
       };
 
       final response = await dio.post(
         loginPageUrl,
-        data: FormData.fromMap(formData),
+        data: formData,
         options: Options(
+          contentType: Headers.formUrlEncodedContentType,
           headers: {
             ...commonHeaders,
-            'Content-Type': 'application/x-www-form-urlencoded',
             'Referer': loginPageUrl,
+            'Origin': _origin,
           },
           followRedirects: false,
           validateStatus: (status) => status! < 500,
@@ -128,6 +213,17 @@ class SsoScraper extends BaseScraper {
         final location = response.headers.value('location');
         if (kDebugMode) print('SsoScraper: Login redirecting to $location');
 
+        // 新版 ASP.NET Core 在 Antiforgery 驗證失敗時會 302 導回登入頁，
+        // 不能誤判成登入成功。
+        if (location != null &&
+            location.toLowerCase().contains('account/login')) {
+          return {
+            'success': false,
+            'status': 'error',
+            'message': 'Login redirected back to login page',
+          };
+        }
+
         // 開啟二步驟驗證（TOTP）的帳號：帳密／驗證碼正確後不會直接完成登入，
         // 而是被導向 Authenticator 頁要求輸入 6 碼驗證碼。抓該頁的新
         // __RequestVerificationToken 交給上層，讓 UI 收集 TOTP 後再提交。
@@ -136,9 +232,7 @@ class SsoScraper extends BaseScraper {
         }
 
         if (location != null) {
-          final redirectUrl = location.startsWith('http')
-              ? location
-              : 'https://webapp.yuntech.edu.tw$location';
+          final redirectUrl = _normalizeRedirectUrl(location);
 
           await dio.get(
             redirectUrl,
@@ -149,28 +243,15 @@ class SsoScraper extends BaseScraper {
         return {'success': true, 'message': '登入成功'};
       }
 
-      final document = parseHtml(response.data);
-
       // 從頁面解析學校的驗證錯誤原文（帳密錯誤、驗證碼錯誤、帳號鎖定等）。
       // 有解析到才視為「憑證被明確拒絕」；200 但無驗證訊息代表頁面異常
       // （學校改版/服務異常），歸類為 error 而非帳密錯誤，避免誤導使用者。
-      String? serverMessage;
-      final validationSum = document
-          .querySelector('.validation-summary-errors')
-          ?.text
-          .trim();
-      if (validationSum != null && validationSum.isNotEmpty) {
-        serverMessage = validationSum;
-      }
-
-      final fieldError = document
-          .querySelector('.field-validation-error')
-          ?.text
-          .trim();
-      if (fieldError != null && fieldError.isNotEmpty) {
-        serverMessage = serverMessage == null
-            ? fieldError
-            : '$serverMessage ($fieldError)';
+      final serverMessage = extractServerError(response.data?.toString() ?? '');
+      if (kDebugMode) {
+        print(
+          'SsoScraper: Login status=${response.statusCode}, '
+          'serverMessage=$serverMessage',
+        );
       }
 
       if (serverMessage != null) {
@@ -205,9 +286,7 @@ class SsoScraper extends BaseScraper {
   /// 抓 Authenticator（TOTP）頁面並取出新的 __RequestVerificationToken。
   /// 回傳 `mfaRequired: true`，讓上層改為收集 6 碼驗證碼再呼叫 [submitTotp]。
   Future<Map<String, dynamic>> _fetchTotpChallenge(String location) async {
-    final url = location.startsWith('http')
-        ? location
-        : 'https://webapp.yuntech.edu.tw$location';
+    final url = _normalizeRedirectUrl(location);
     final res = await dio.get(
       url,
       options: Options(
@@ -256,12 +335,13 @@ class SsoScraper extends BaseScraper {
 
       final response = await dio.post(
         validateTotpUrl,
-        data: FormData.fromMap(formData),
+        data: formData,
         options: Options(
+          contentType: Headers.formUrlEncodedContentType,
           headers: {
             ...commonHeaders,
-            'Content-Type': 'application/x-www-form-urlencoded',
             'Referer': authenticatorUrl,
+            'Origin': _origin,
           },
           followRedirects: false,
           validateStatus: (status) => status! < 500,
@@ -273,7 +353,7 @@ class SsoScraper extends BaseScraper {
         if (kDebugMode) print('SsoScraper: TOTP redirecting to $location');
 
         // 驗證碼錯誤 → 被導回登入頁，session 已失效，需重新登入。
-        if (location.contains('Account/Login')) {
+        if (location.toLowerCase().contains('account/login')) {
           return {
             'success': false,
             'status': 'rejected',
@@ -282,9 +362,7 @@ class SsoScraper extends BaseScraper {
           };
         }
 
-        final redirectUrl = location.startsWith('http')
-            ? location
-            : 'https://webapp.yuntech.edu.tw$location';
+        final redirectUrl = _normalizeRedirectUrl(location);
         await dio.get(
           redirectUrl,
           options: Options(headers: commonHeaders, followRedirects: true),
@@ -293,7 +371,14 @@ class SsoScraper extends BaseScraper {
       }
 
       // 沒有轉址（停留在 Authenticator 頁）視為驗證失敗，可再試一次。
-      return {'success': false, 'status': 'rejected', 'message': '二步驟驗證碼錯誤'};
+      final serverMessage = extractServerError(response.data?.toString() ?? '');
+      return {
+        'success': false,
+        'status': 'rejected',
+        'message': (serverMessage != null && serverMessage.isNotEmpty)
+            ? serverMessage
+            : '二步驟驗證碼錯誤',
+      };
     } catch (e) {
       if (isNetworkError(e)) {
         return {
