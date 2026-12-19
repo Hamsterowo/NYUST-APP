@@ -1,6 +1,6 @@
 # 網頁 JSON 端點優先於 App 端點
 
-把爬蟲換成 JSON 時，同一份資料若網站本身有網頁 JSON 端點、官方 App 也有 App 端點，**優先用網頁 JSON 端點**，找不到才用 App 端點。原因是網頁 JSON 端點跟爬蟲一樣使用網頁登入的 cookie，換掉爬蟲不必改變驗證方式：登入流程、背景成績通知、離線時保留 session 的規則（`docs/offline.md`）都維持原樣。
+把爬蟲換成 JSON 時，同一份資料若網站本身有網頁 JSON 端點、官方 App 也有 App 端點，**優先用網頁 JSON 端點**，找不到才用 App 端點。原因是網頁 JSON 端點跟爬蟲一樣使用網頁登入的 cookie，換掉爬蟲不必改變驗證方式：登入流程、背景成績通知、離線時保留 session 的規則（見 [CLAUDE.md 的「Offline handling & session resilience」](../../CLAUDE.md#offline-handling--session-resilience)）都維持原樣。
 
 ## Considered Options
 
